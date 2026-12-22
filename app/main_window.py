@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from services.amount_comparator import compare_amounts
 from services.container_matcher import reconcile_containers
-from services.excel_loader import load_workbook, load_sheet, load_sheet_data, load_column_values
+from services.excel_loader import load_workbook, inspect_selected_sheet, load_sheet, load_sheet_data, load_column_values
 from services.task_plan_validator import validate_plan
 from services.data_normalizer import is_valid_container_number
 
@@ -399,9 +399,13 @@ class MainWindow(QMainWindow):
         if not data or name not in data:
             return
         info = data[name]
-        if not info.get("hidden_rows_checked"):
+        if not info.get("inspected"):
             path = self.ref_path if key == "reference" else self.cmp_path
-            info = load_sheet(path, name, info["header_row"])
+            try:
+                info = inspect_selected_sheet(path, name)
+            except Exception as exc:
+                self.show_message(QMessageBox.Icon.Critical, "시트를 읽을 수 없어요", str(exc))
+                return
             data[name] = info
         tab["max_header_row"] = info["max_header_row"]
         tab["header_value"].setText(f"{info['header_row'] + 1}행")

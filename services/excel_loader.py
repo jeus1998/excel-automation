@@ -1,4 +1,5 @@
 from pathlib import Path
+from functools import lru_cache
 import posixpath
 from zipfile import ZipFile
 import xml.etree.ElementTree as ET
@@ -16,13 +17,34 @@ def _engine(path):
     return "xlrd" if Path(path).suffix.lower() == ".xls" else "openpyxl"
 
 
+def _file_key(path):
+    path = Path(path).resolve()
+    stat = path.stat()
+    return str(path), (stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=24)
+def _preview(path, stamp, sheet_name):
+    return pd.read_excel(path, sheet_name=sheet_name, header=None,
+                         nrows=PREVIEW_SCAN_ROWS, engine=_engine(path))
+
+
 def load_workbook(path):
-    """Read sheet names, header candidates, and small previews without loading full data."""
+    """List sheets immediately. Inspect each sheet when it is selected."""
     path = Path(path)
     if path.suffix.lower() not in SUPPORTED:
         raise ValueError("지원하지 않는 파일 형식입니다. xlsx, xlsm, xls 파일을 선택하세요.")
     with pd.ExcelFile(path, engine=_engine(path)) as book:
-        return {name: inspect_sheet(book, name) for name in book.sheet_names}
+        return {name: {"inspected": False, "hidden_rows_checked": False}
+                for name in book.sheet_names}
+
+
+def inspect_selected_sheet(path, sheet_name):
+    filename, stamp = _file_key(path)
+    raw = _preview(filename, stamp, sheet_name)
+    info = _metadata(raw, _guess_header_row(raw), hidden_row_numbers(path, sheet_name))
+    info["inspected"] = True
+    return info
 
 
 def inspect_sheet(book, name):
@@ -86,12 +108,18 @@ def _guess_header_row(raw):
 
 def hidden_row_numbers(path, sheet_name):
     """Return original Excel row numbers hidden in one sheet, without opening Excel."""
+    path, stamp = _file_key(path)
+    return set(_hidden_rows(path, stamp, sheet_name))
+
+
+@lru_cache(maxsize=32)
+def _hidden_rows(path, stamp, sheet_name):
     path = Path(path)
     if path.suffix.lower() == ".xls":
         import xlrd
         book = xlrd.open_workbook(str(path), formatting_info=True, on_demand=True)
         sheet = book.sheet_by_name(sheet_name)
-        return {index + 1 for index, info in sheet.rowinfo_map.items() if info.hidden}
+        return frozenset(index + 1 for index, info in sheet.rowinfo_map.items() if info.hidden)
     if path.suffix.lower() not in {".xlsx", ".xlsm"}:
         return set()
     with ZipFile(path) as archive:
@@ -106,22 +134,26 @@ def hidden_row_numbers(path, sheet_name):
                 break
         if sheet_path is None:
             raise KeyError(f"시트를 찾을 수 없습니다: {sheet_name}")
-        root = ET.fromstring(archive.read(sheet_path))
-    return {
-        int(row.attrib["r"])
-        for row in root.findall(f".//{{{MAIN_NS}}}sheetData/{{{MAIN_NS}}}row")
-        if row.attrib.get("hidden", "0").casefold() in {"1", "true"}
-    }
+        hidden = set()
+        # Stream sheet XML to avoid building a tree for every cell in large sheets.
+        with archive.open(sheet_path) as stream:
+            for _, element in ET.iterparse(stream, events=("end",)):
+                if element.tag == f"{{{MAIN_NS}}}row" and element.attrib.get("hidden", "0").casefold() in {"1", "true"}:
+                    hidden.add(int(element.attrib["r"]))
+                element.clear()
+    return frozenset(hidden)
 
 
 def load_sheet(path, sheet_name, header_row):
     """Rebuild one sheet's header and visible preview after sheet/header selection."""
     path = Path(path)
     hidden = hidden_row_numbers(path, sheet_name)
-    with pd.ExcelFile(path, engine=_engine(path)) as book:
-        raw = pd.read_excel(book, sheet_name=sheet_name, header=None, nrows=PREVIEW_SCAN_ROWS)
-        chosen_header = min(max(0, header_row), max(0, len(raw) - 1))
-        return _metadata(raw, chosen_header, hidden)
+    filename, stamp = _file_key(path)
+    raw = _preview(filename, stamp, sheet_name)
+    chosen_header = min(max(0, header_row), max(0, len(raw) - 1))
+    info = _metadata(raw, chosen_header, hidden)
+    info["inspected"] = True
+    return info
 
 
 def load_sheet_data(path, sheet_name, header_row, visible_only=False):
